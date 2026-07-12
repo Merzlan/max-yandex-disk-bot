@@ -4,6 +4,209 @@ import 'dotenv/config';
 import fs from 'fs';
 import { Bot } from '@maxhub/max-bot-api';
 
+import { PNG } from 'pngjs';
+import jpeg from 'jpeg-js';
+import pixelmatch from 'pixelmatch';
+
+// Хранилище для предыдущего состояния пикселей картинки в оперативной памяти
+let previousPhotoBuffer = null;
+let previousPhotoDimensions = null;
+
+/**
+ * Декодирует буфер изображения в сырые RGBA пиксели
+ */
+function decodeImage(buffer, isPng) {
+  try {
+    if (isPng) {
+      return PNG.sync.read(buffer);
+    } else {
+      // Для JPG/JPEG
+      const rawImageData = jpeg.decode(buffer, { useTArray: true });
+      return {
+        width: rawImageData.width,
+        height: rawImageData.height,
+        data: rawImageData.data
+      };
+    }
+  } catch (e) {
+    console.error('Ошибка декодирования изображения:', e.message);
+    return null;
+  }
+}
+
+/**
+ * Функция проверки конкретного фото на сильные изменения
+ */
+async function checkPhotoChanges() {
+  const photoPath = config.trackPhotoPath;
+  if (!photoPath) return;
+
+  try {
+    console.log(`[МОНИТОРИНГ ФОТО] Проверяю файл: ${photoPath}`);
+    
+    // 1. Скачиваем актуальный буфер с Яндекс Диска
+    const currentBuffer = await downloadFileToBuffer(photoPath);
+    if (!currentBuffer) {
+      console.log(`[МОНИТОРИНГ ФОТО] Файл не найден или не удалось скачать.`);
+      return;
+    }
+
+    const isPng = photoPath.toLowerCase().endsWith('.png');
+    const currentImg = decodeImage(currentBuffer, isPng);
+    
+    if (!currentImg) return;
+
+    // Если это самый первый запуск — просто запоминаем картинку и выходим
+    if (!previousPhotoBuffer) {
+      previousPhotoBuffer = currentImg.data;
+      previousPhotoDimensions = { width: currentImg.width, height: currentImg.height };
+      console.log(`[МОНИТОРИНГ ФОТО] Базовое изображение успешно сохранено в память.`);
+      return;
+    }
+
+    // Проверяем, совпадает ли разрешение. Если разрешение изменилось — картинка точно другая
+    if (currentImg.width !== previousPhotoDimensions.width || currentImg.height !== previousPhotoDimensions.height) {
+      console.log(`[МОНИТОРИНГ ФОТО] Изменилось разрешение картинки. Считаем за 100% изменение.`);
+      
+      // Обновляем данные в памяти
+      previousPhotoBuffer = currentImg.data;
+      previousPhotoDimensions = { width: currentImg.width, height: currentImg.height };
+      
+      await sendPhotoAlert(currentBuffer, photoPath, 100);
+      return;
+    }
+
+    // 2. Попиксельное сравнение через pixelmatch
+    const totalPixels = currentImg.width * currentImg.height;
+    const diffBuffer = new Uint8Array(totalPixels * 4); // Буфер для дельты (необязателен, но нужен для библиотеки)
+
+    // Считаем количество изменившихся пикселей
+    const mismatchedPixels = pixelmatch(
+      previousPhotoBuffer,
+      currentImg.data,
+      diffBuffer,
+      currentImg.width,
+      currentImg.height,
+      { threshold: 0.1 } // Чувствительность к изменению цвета отдельного пикселя (0.1 — оптимально)
+    );
+
+    const diffPercent = (mismatchedPixels / totalPixels) * 100;
+    console.log(`[МОНИТОРИНГ ФОТО] Разница с прошлым кадром: ${diffPercent.toFixed(2)}%`);
+
+    const targetThreshold = parseFloat(config.changeThresholdPercent || 10);
+
+    // 3. Если разница больше порога — отправляем фото
+    if (diffPercent >= targetThreshold) {
+      console.log(`[МОНИТОРИНГ ФОТО] Порог превышен! Отправляю фото...`);
+      
+      // Сначала обновляем кэш, чтобы не спамить при следующем тике
+      previousPhotoBuffer = currentImg.data;
+      
+      await sendPhotoAlert(currentBuffer, photoPath, diffPercent);
+    }
+
+  } catch (error) {
+    console.error('Ошибка в модуле проверки фото:', error.message);
+  }
+}
+
+
+/**
+ * Отправка уведомления об изменении фото для type=image
+ */
+async function sendPhotoAlert(imageBuffer, diskPath, diffPercent) {
+  try {
+    console.log(`[MAX API Фото] Шаг 1: Регистрируем загрузку изображения...`);
+    
+    // 1. Делаем запрос на /uploads?type=image. Здесь возвращается ТОЛЬКО { url }
+    const uploadRegResponse = await fetch(`${MAX_API_BASE}/uploads?type=image`, {
+      method: 'POST',
+      headers: { 
+        'Authorization': botToken, 
+        'Accept': 'application/json' 
+      }
+    });
+
+    if (!uploadRegResponse.ok) {
+      console.error(`[MAX API Фото] Ошибка регистрации:`, await uploadRegResponse.text());
+      return;
+    }
+    
+    const regData = await uploadRegResponse.json();
+    const uploadUrl = regData.url;
+
+    if (!uploadUrl) {
+      console.error(`[MAX API Фото] Ссылка на загрузку не получена`);
+      return;
+    }
+
+    console.log(`[MAX API Фото] Шаг 2: Отправляем файл на хост изображений (iu.oneme.ru)...`);
+
+    // 2. Формируем Multipart запрос
+    const formData = new FormData();
+    const fileName = diskPath.split('/').pop() || 'photo.jpg';
+    
+    // Определяем mime-тип в зависимости от расширения
+    const isPng = fileName.toLowerCase().endsWith('.png');
+    const mimeType = isPng ? 'image/png' : 'image/jpeg';
+    
+    const file = new File([imageBuffer], fileName, { type: mimeType });
+    formData.append('data', file);
+
+    const uploadFileResponse = await fetch(uploadUrl, { 
+      method: 'POST', 
+      body: formData 
+    });
+
+    if (!uploadFileResponse.ok) {
+      console.error(`[MAX API Фото] Ошибка отправки бинарника на CDN:`, await uploadFileResponse.text());
+      return;
+    }
+
+    // Получаем JSON ответ от iu.oneme.ru
+    const uploadResult = await uploadFileResponse.json();
+    
+    let imageToken = null;
+    
+    // Безопасно достаем токен из динамического хэш-ключа объекта photos
+    if (uploadResult && uploadResult.photos) {
+      const keys = Object.keys(uploadResult.photos);
+      if (keys.length > 0) {
+        imageToken = uploadResult.photos[keys[0]].token;
+      }
+    }
+
+    if (!imageToken) {
+      console.error(`[MAX API Фото] Не удалось извлечь token из структуры ответа:`, uploadResult);
+      return;
+    }
+
+    console.log(`[MAX API Фото] Шаг 3: Токен успешно извлечен. Отправляем сообщение...`);
+
+    // Небольшая пауза, чтобы сервер MAX успел проиндексировать картинку
+    await delay(2000);
+
+    const text = `📸 *Внимание! Изображение изменилось!*\n📌 Файл: \`${diskPath}\`\n📊 Процент изменений: *${diffPercent.toFixed(1)}%*`;
+    
+    // Отправляем финальное сообщение с картинкой через токен
+    await bot.api.sendMessageToUser(config.notifyUserId, text, {
+      attachments: [
+        {
+          type: 'image',
+          payload: { 
+            token: imageToken 
+          }
+        }
+      ]
+    });
+    console.log(`[МОНИТОРИНГ ФОТО] Уведомление с картинкой успешно доставлено.`);
+
+  } catch (e) {
+    console.error('🔴 Критическая ошибка во время отправки фото:', e.message);
+  }
+}
+
+
 const botToken = process.env.BOT_TOKEN;
 const yandexToken = process.env.YANDEX_DISK_TOKEN;
 
@@ -55,7 +258,7 @@ async function downloadFileToBuffer(diskPath) {
 }
 
 /**
- * Загрузка видео согласно официальной документации MAX API (2026)
+ * Загрузка видео согласно официальной документации MAX API
  * Возвращает токен, полученный на Шаге 1 регистрации
  */
 async function uploadVideoToMaxPlatform(fileBuffer, fileName) {
@@ -186,7 +389,7 @@ async function checkUpdates() {
             const videoToken = await uploadVideoToMaxPlatform(videoBuffer, item.name);
             
             if (videoToken) {
-              // Даем серверам Одноклассников/MAX пару секунд на обработку и индексацию видеоконтента
+              // Даем серверам MAX пару секунд на обработку и индексацию видеоконтента
               console.log(`Ждем обработки видео кодеками MAX...`);
               await delay(4500);
 
@@ -236,3 +439,7 @@ console.log('Бот фонового мониторинга Яндекс Дис�
 // Первый моментальный запуск и последующий интервал раз в минуту
 checkUpdates();
 setInterval(checkUpdates, 60000);
+
+// Запуск мониторинга конкретного фото
+checkPhotoChanges();
+setInterval(checkPhotoChanges, 30000); // Проверяем фото каждые 30 секунд
