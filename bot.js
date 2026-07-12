@@ -87,7 +87,7 @@ async function checkPhotoChanges() {
       diffBuffer,
       currentImg.width,
       currentImg.height,
-      { threshold: 0.1 } // Чувствительность к изменению цвета отдельного пикселя (0.1 — оптимально)
+      { threshold: 0.1 }
     );
 
     const diffPercent = (mismatchedPixels / totalPixels) * 100;
@@ -95,14 +95,17 @@ async function checkPhotoChanges() {
 
     const targetThreshold = parseFloat(config.changeThresholdPercent || 10);
 
-    // 3. Если разница больше порога — отправляем фото
+  
+    // В ЛЮБОМ СЛУЧАЕ запоминаем текущий кадр как новую базу для следующей проверки.
+    // Теперь отсчёт дельты всегда сбрасывается на 0 относительно последнего увиденного кадра.
+    previousPhotoBuffer = currentImg.data;
+
+    // И только после обновления базы проверяем, нужно ли слать уведомление
     if (diffPercent >= targetThreshold) {
-      console.log(`[МОНИТОРИНГ ФОТО] Порог превышен! Отправляю фото...`);
-      
-      // Сначала обновляем кэш, чтобы не спамить при следующем тике
-      previousPhotoBuffer = currentImg.data;
-      
+      console.log(`[МОНИТОРИНГ ФОТО] Порог в ${targetThreshold}% превышен! Отправляю фото...`);
       await sendPhotoAlert(currentBuffer, photoPath, diffPercent);
+    } else {
+      console.log(`[МОНИТОРИНГ ФОТО] Изменения незначительны. База обновлена, жду следующий тик.`);
     }
 
   } catch (error) {
