@@ -3,6 +3,7 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 import 'dotenv/config';
 import fs from 'fs';
 import { Bot } from '@maxhub/max-bot-api';
+import Database from 'better-sqlite3'; // Импортируем SQLite
 
 import { PNG } from 'pngjs';
 import jpeg from 'jpeg-js';
@@ -19,12 +20,16 @@ if (!botToken || !yandexToken) {
 }
 
 const config = JSON.parse(fs.readFileSync('./config.json', 'utf-8'));
-const WATCH_PATH = config.watchPath === '/' ? '' : config.watchPath.replace(/\/$/, '');
+
+// Читаем массив путей из config.json
+const WATCH_PATHS = (config.watchPaths || []).map(p => p === '/' ? '' : p.replace(/\/$/, ''));
 const MAX_API_BASE = 'https://platform-api2.max.ru';
+
+// Задаем секретное слово для подписки (если в конфиге нет, будет дефолтное)
+const SECRET_PASSWORD = config.subscribePassword || 'my_secret_pass_2026';
 
 const bot = new Bot(botToken);
 
-// ИСПРАВЛЕНО: Вместо Set теперь используем Map, чтобы хранить пары "путь: хэш_файла"
 const knownItems = new Map(); 
 let isFirstRun = true;
 
@@ -32,6 +37,100 @@ let previousPhotoBuffer = null;
 let previousPhotoDimensions = null;
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// ============================================================================
+// ИНИЦИАЛИЗАЦИЯ БАЗЫ ДАННЫХ (SQLite)
+// ============================================================================
+const db = new Database('monitoring.db');
+
+// Создаем таблицу подписчиков, если она еще не создана
+db.prepare(`
+  CREATE TABLE IF NOT EXISTS subscribers (
+    user_id TEXT PRIMARY KEY,
+    subscribed_at TEXT
+  )
+`).run();
+
+/**
+ * Вспомогательная функция для рассылки сообщений всем подписчикам из БД
+ */
+async function broadcastMessage(text, options = {}) {
+  try {
+    // Получаем список всех user_id из базы данных
+    const rows = db.prepare('SELECT user_id FROM subscribers').all();
+    
+    if (rows.length === 0) {
+      console.log('[РАССЫЛКА] Нет активных подписчиков в базе данных.');
+      return;
+    }
+
+    for (const row of rows) {
+      try {
+        await bot.api.sendMessageToUser(row.user_id, text, options);
+      } catch (err) {
+        console.error(`[РАССЫЛКА] Не удалось отправить сообщение пользователю ${row.user_id}:`, err.message);
+      }
+    }
+  } catch (error) {
+    console.error('Ошибка при генерации массовой рассылки:', error.message);
+  }
+}
+
+// ============================================================================
+// ОБРАБОТЧИК КОМАНД БОТА
+// ============================================================================
+bot.on('message_created', async (ctx) => {
+  const msg = ctx.message;
+  
+  // Безопасно проверяем структуру, чтобы ничего не упало
+  if (!msg || !msg.sender || !msg.body) return;
+
+  const senderId = msg.sender.user_id; // ID пользователя для БД
+  const text = (msg.body.text || '').trim(); // Текст команды
+
+  try {
+    // ОБРАБОТКА КОМАНДЫ: /подписка [пароль]
+    if (text.startsWith('/подписка')) {
+      const parts = text.split(/\s+/);
+      const password = parts[1]; // Пароль идет вторым аргументом через пробел
+
+      if (!password) {
+        return ctx.reply('❌ Ошибка! Введите команду вместе с паролем через пробел.\nПример: `/подписка ваш_пароль`');
+      }
+
+      if (password !== SECRET_PASSWORD) {
+        return ctx.reply('❌ Неверный пароль. Доступ к уведомлениям мониторинга запрещен.');
+      }
+
+      // Записываем пользователя в БД (сохраняем senderId)
+      const stmt = db.prepare('INSERT OR IGNORE INTO subscribers (user_id, subscribed_at) VALUES (?, ?)');
+      const info = stmt.run(senderId.toString(), new Date().toISOString());
+
+      if (info.changes > 0) {
+        console.log(`[БД] Добавлен новый подписчик: ${senderId} (${msg.sender.first_name || 'Без имени'})`);
+        return ctx.reply('✅ Успешно! Вы подписались на уведомления мониторинга Яндекс Диска.');
+      } else {
+        return ctx.reply('ℹ️ Вы уже подписаны на уведомления.');
+      }
+    }
+
+    // ОБРАБОТКА КОМАНДЫ: /отписка
+    if (text === '/отписка') {
+      const stmt = db.prepare('DELETE FROM subscribers WHERE user_id = ?');
+      const info = stmt.run(senderId.toString());
+
+      if (info.changes > 0) {
+        console.log(`[БД] Пользователь отписался: ${senderId}`);
+        return ctx.reply('❌ Вы отписались от уведомлений мониторинга.');
+      } else {
+        return ctx.reply('ℹ️ Вы не были подписаны на уведомления.');
+      }
+    }
+
+  } catch (handlerError) {
+    console.error('🔴 Ошибка внутри обработчика команд MAX:', handlerError);
+  }
+});
 
 // ============================================================================
 // МОДУЛЬ ОБРАБОТКИ И МОНИТОРИНГА ФОТО
@@ -151,7 +250,8 @@ async function sendPhotoAlert(imageBuffer, diskPath, diffPercent) {
     await delay(2000);
 
     const text = `📸 *Внимание! Изображение изменилось!*\n📌 Файл: \`${diskPath}\`\n📊 Процент изменений: *${diffPercent.toFixed(1)}%*`;
-    await bot.api.sendMessageToUser(config.notifyUserId, text, {
+    
+    await broadcastMessage(text, {
       attachments: [{ type: 'image', payload: { token: imageToken } }]
     });
   } catch (e) {
@@ -232,33 +332,39 @@ async function scanFolderRecursive(currentPath) {
  */
 async function checkUpdates() {
   try {
-    console.log(`[${new Date().toLocaleTimeString()}] Проверка изменений в папке: ${WATCH_PATH || '/'}`);
-    const currentItems = await scanFolderRecursive(WATCH_PATH);
+    console.log(`[${new Date().toLocaleTimeString()}] Запуск сканирования директорий...`);
+    
+    //Собираем файлы со всех указанных путей в одну общую кучу
+    let currentItems = [];
+    for (const path of WATCH_PATHS) {
+      console.log(` -> Проверка изменений в ветке: ${path || '/'}`);
+      const folderItems = await scanFolderRecursive(path);
+      currentItems = currentItems.concat(folderItems);
+    }
 
     for (const item of currentItems) {
       const itemPath = item.path;
       const cleanPath = itemPath.replace('disk:', '');
       const isDir = item.type === 'dir';
       
-      //У папок берем дату модификации, у файлов —  MD5 хэш содержимого
       const currentFileMarker = isDir ? item.modified : (item.md5 || item.modified);
 
-      // СЛУЧАЙ 1: Файла вообще не было в кэше (Новый объект)
+      // СЛУЧАЙ 1: Новый объект
       if (!knownItems.has(itemPath)) {
         knownItems.set(itemPath, currentFileMarker);
 
-        if (isFirstRun) continue; // Пропускаем отправку уведомлений при первом старте
+        if (isFirstRun) continue;
 
         const isMp4Video = !isDir && item.name.toLowerCase().endsWith('.mp4');
 
         if (isDir) {
           const text = `📁 *Создана новая папка!*\n📌 Путь: ${cleanPath}\n📅 Обнаружено: ${new Date().toLocaleString('ru-RU')}`;
-          await bot.api.sendMessageToUser(config.notifyUserId, text);
+          await broadcastMessage(text);
         } 
         else if (isMp4Video) {
           console.log(`Найдено новое видео: ${item.name}. Загрузка...`);
           const infoText = `🎬 *Обнаружено новое видео!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n⏳ Загружаю файл в мессенджер, подождите...`;
-          await bot.api.sendMessageToUser(config.notifyUserId, infoText);
+          await broadcastMessage(infoText);
 
           const videoBuffer = await downloadFileToBuffer(item.path);
           if (videoBuffer) {
@@ -266,7 +372,7 @@ async function checkUpdates() {
             if (videoToken) {
               await delay(4500);
               const baseText = `🎬 *Новое видео успешно загружено!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}`;
-              await bot.api.sendMessageToUser(config.notifyUserId, baseText, {
+              await broadcastMessage(baseText, {
                 attachments: [{ type: 'video', payload: { token: videoToken } }]
               });
             }
@@ -274,26 +380,22 @@ async function checkUpdates() {
         } 
         else {
           const text = `📄 *Загружен новый файл!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n📅 Обнаружено: ${new Date().toLocaleString('ru-RU')}`;
-          await bot.api.sendMessageToUser(config.notifyUserId, text);
+          await broadcastMessage(text);
         }
       } 
-      // СЛУЧАЙ 2: Файл уже был в базе, но его маркер (MD5 или дата) изменился
+      // СЛУЧАЙ 2: Изменение объекта
       else if (knownItems.get(itemPath) !== currentFileMarker) {
-        // Обновляем маркер в кэше, чтобы не спамить
         knownItems.set(itemPath, currentFileMarker);
 
         if (isFirstRun) continue;
 
-        if (isDir) {
-          continue; 
-        }
+        if (isDir) continue; 
 
         const isMp4Video = item.name.toLowerCase().endsWith('.mp4');
 
         if (isMp4Video) {
-          // Если обновился уже существующий видеофайл
           const infoText = `🔄 *Обновлено существующее видео!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n⏳ Перезагружаю обновленную версию...`;
-          await bot.api.sendMessageToUser(config.notifyUserId, infoText);
+          await broadcastMessage(infoText);
 
           const videoBuffer = await downloadFileToBuffer(item.path);
           if (videoBuffer) {
@@ -301,15 +403,14 @@ async function checkUpdates() {
             if (videoToken) {
               await delay(4500);
               const baseText = `🎬 *Обновленное видео успешно загружено!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}`;
-              await bot.api.sendMessageToUser(config.notifyUserId, baseText, {
+              await broadcastMessage(baseText, {
                 attachments: [{ type: 'video', payload: { token: videoToken } }]
               });
             }
           }
         } else {
-          // Если обновился любой другой файл
           const text = `📝 *Изменено содержимое файла!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n📅 Изменение зафиксировано: ${new Date().toLocaleString('ru-RU')}`;
-          await bot.api.sendMessageToUser(config.notifyUserId, text);
+          await broadcastMessage(text);
         }
       }
     }
@@ -328,7 +429,7 @@ async function checkUpdates() {
 // ЗАПУСК БОТА И ТАЙМЕРОВ
 // ============================================================================
 bot.start();
-console.log('Бот фонового мониторинга Яндекс Диска (MAX API 2026) успешно запущен.');
+console.log('Бот фонового мониторинга Яндекс Диска (MAX API 2026) запущен.');
 
 checkUpdates();
 setInterval(checkUpdates, 60000);
