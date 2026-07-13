@@ -16,12 +16,25 @@ import pixelmatch from 'pixelmatch';
 const LOG_FILE_PATH = './app.log';
 
 /**
- * Универсальная функция для логирования событий с меткой времени.
+ * Универсальная функция для логирования событий с меткой времени по МСК.
  * @param {string} message - Текст лога
  * @param {boolean} isError - Флаг, является ли сообщение ошибкой
  */
 function log(message, isError = false) {
-  const timestamp = new Date().toISOString(); 
+  // Получаем текущую дату и время строго по московскому часовому поясу
+  const mskFormatter = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: 'Europe/Moscow',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+
+  // Преобразуем в привычный формат: ДД.ММ.ГГГГ, ЧЧ:ММ:СС
+  const timestamp = mskFormatter.format(new Date()); 
   const logLine = `[${timestamp}] ${isError ? '🔴 ERROR:' : 'ℹ️ INFO:'} ${message}\n`;
 
   fs.appendFile(LOG_FILE_PATH, logLine, 'utf-8', (err) => {
