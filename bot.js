@@ -3,11 +3,36 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 import 'dotenv/config';
 import fs from 'fs';
 import { Bot } from '@maxhub/max-bot-api';
-import Database from 'better-sqlite3'; // Импортируем SQLite
+import Database from 'better-sqlite3'; 
 
 import { PNG } from 'pngjs';
 import jpeg from 'jpeg-js';
 import pixelmatch from 'pixelmatch';
+
+// ============================================================================
+// МОДУЛЬ ЛОГИРОВАНИЯ В ФАЙЛ И КОНСОЛЬ
+// ============================================================================
+const LOG_FILE_PATH = './app.log';
+
+/**
+ * Универсальная функция для логирования событий с меткой времени.
+ * @param {string} message - Текст лога
+ * @param {boolean} isError - Флаг, является ли сообщение ошибкой
+ */
+function log(message, isError = false) {
+  const timestamp = new Date().toISOString(); 
+  const logLine = `[${timestamp}] ${isError ? '🔴 ERROR:' : 'ℹ️ INFO:'} ${message}\n`;
+
+  fs.appendFile(LOG_FILE_PATH, logLine, 'utf-8', (err) => {
+    if (err) console.error(`Не удалось записать лог в файл: ${err.message}`);
+  });
+
+  if (isError) {
+    console.error(message);
+  } else {
+    console.log(message);
+  }
+}
 
 // ============================================================================
 // ИНИЦИАЛИЗАЦИЯ И КОНФИГУРАЦИЯ
@@ -16,20 +41,18 @@ const botToken = process.env.BOT_TOKEN;
 const yandexToken = process.env.YANDEX_DISK_TOKEN;
 
 if (!botToken || !yandexToken) {
-  throw new Error('Проверьте BOT_TOKEN и YANDEX_DISK_TOKEN в файле .env');
+  const errText = 'Проверьте BOT_TOKEN и YANDEX_DISK_TOKEN в файле .env';
+  log(errText, true);
+  throw new Error(errText);
 }
 
 const config = JSON.parse(fs.readFileSync('./config.json', 'utf-8'));
 
-// Читаем массив путей из config.json
 const WATCH_PATHS = (config.watchPaths || []).map(p => p === '/' ? '' : p.replace(/\/$/, ''));
 const MAX_API_BASE = 'https://platform-api2.max.ru';
-
-// Задаем секретное слово для подписки (если в конфиге нет, будет дефолтное)
 const SECRET_PASSWORD = config.subscribePassword || 'my_secret_pass_2026';
 
 const bot = new Bot(botToken);
-
 const knownItems = new Map(); 
 let isFirstRun = true;
 
@@ -43,7 +66,6 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // ============================================================================
 const db = new Database('monitoring.db');
 
-// Создаем таблицу подписчиков, если она еще не создана
 db.prepare(`
   CREATE TABLE IF NOT EXISTS subscribers (
     user_id TEXT PRIMARY KEY,
@@ -51,28 +73,27 @@ db.prepare(`
   )
 `).run();
 
-/**
- * Вспомогательная функция для рассылки сообщений всем подписчикам из БД
- */
 async function broadcastMessage(text, options = {}) {
   try {
-    // Получаем список всех user_id из базы данных
     const rows = db.prepare('SELECT user_id FROM subscribers').all();
     
     if (rows.length === 0) {
-      console.log('[РАССЫЛКА] Нет активных подписчиков в базе данных.');
+      log('[РАССЫЛКА] Нет активных подписчиков в базе данных.');
       return;
     }
 
     for (const row of rows) {
       try {
         await bot.api.sendMessageToUser(row.user_id, text, options);
+        // ЛОГ: Успешная отправка сообщения/медиа пользователю
+        const contentType = options.attachments ? `медиа (${options.attachments[0].type})` : 'текст';
+        log(`[РАССЫЛКА] Уведомление [${contentType}] успешно отправлено пользователю ${row.user_id}`);
       } catch (err) {
-        console.error(`[РАССЫЛКА] Не удалось отправить сообщение пользователю ${row.user_id}:`, err.message);
+        log(`[РАССЫЛКА] Не удалось отправить сообщение пользователю ${row.user_id}: ${err.message}`, true);
       }
     }
   } catch (error) {
-    console.error('Ошибка при генерации массовой рассылки:', error.message);
+    log(`Ошибка при генерации массовой рассылки: ${error.message}`, true);
   }
 }
 
@@ -81,18 +102,15 @@ async function broadcastMessage(text, options = {}) {
 // ============================================================================
 bot.on('message_created', async (ctx) => {
   const msg = ctx.message;
-  
-  // Безопасно проверяем структуру, чтобы ничего не упало
   if (!msg || !msg.sender || !msg.body) return;
 
-  const senderId = msg.sender.user_id; // ID пользователя для БД
-  const text = (msg.body.text || '').trim(); // Текст команды
+  const senderId = msg.sender.user_id; 
+  const text = (msg.body.text || '').trim(); 
 
   try {
-    // ОБРАБОТКА КОМАНДЫ: /подписка [пароль]
     if (text.startsWith('/подписка')) {
       const parts = text.split(/\s+/);
-      const password = parts[1]; // Пароль идет вторым аргументом через пробел
+      const password = parts[1]; 
 
       if (!password) {
         return ctx.reply('❌ Ошибка! Введите команду вместе с паролем через пробел.\nПример: `/подписка ваш_пароль`');
@@ -102,25 +120,23 @@ bot.on('message_created', async (ctx) => {
         return ctx.reply('❌ Неверный пароль. Доступ к уведомлениям мониторинга запрещен.');
       }
 
-      // Записываем пользователя в БД (сохраняем senderId)
       const stmt = db.prepare('INSERT OR IGNORE INTO subscribers (user_id, subscribed_at) VALUES (?, ?)');
       const info = stmt.run(senderId.toString(), new Date().toISOString());
 
       if (info.changes > 0) {
-        console.log(`[БД] Добавлен новый подписчик: ${senderId} (${msg.sender.first_name || 'Без имени'})`);
+        log(`[БД] Добавлен новый подписчик: ${senderId} (${msg.sender.first_name || 'Без имени'})`);
         return ctx.reply('✅ Успешно! Вы подписались на уведомления мониторинга Яндекс Диска.');
       } else {
         return ctx.reply('ℹ️ Вы уже подписаны на уведомления.');
       }
     }
 
-    // ОБРАБОТКА КОМАНДЫ: /отписка
     if (text === '/отписка') {
       const stmt = db.prepare('DELETE FROM subscribers WHERE user_id = ?');
       const info = stmt.run(senderId.toString());
 
       if (info.changes > 0) {
-        console.log(`[БД] Пользователь отписался: ${senderId}`);
+        log(`[БД] Пользователь отписался: ${senderId}`);
         return ctx.reply('❌ Вы отписались от уведомлений мониторинга.');
       } else {
         return ctx.reply('ℹ️ Вы не были подписаны на уведомления.');
@@ -128,7 +144,7 @@ bot.on('message_created', async (ctx) => {
     }
 
   } catch (handlerError) {
-    console.error('🔴 Ошибка внутри обработчика команд MAX:', handlerError);
+    log(`Ошибка внутри обработчика команд MAX: ${handlerError.message}`, true);
   }
 });
 
@@ -141,14 +157,10 @@ function decodeImage(buffer, isPng) {
       return PNG.sync.read(buffer);
     } else {
       const rawImageData = jpeg.decode(buffer, { useTArray: true });
-      return {
-        width: rawImageData.width,
-        height: rawImageData.height,
-        data: rawImageData.data
-      };
+      return { width: rawImageData.width, height: rawImageData.height, data: rawImageData.data };
     }
   } catch (e) {
-    console.error('Ошибка декодирования изображения:', e.message);
+    log(`Ошибка декодирования изображения: ${e.message}`, true);
     return null;
   }
 }
@@ -158,10 +170,10 @@ async function checkPhotoChanges() {
   if (!photoPath) return;
 
   try {
-    console.log(`[МОНИТОРИНГ ФОТО] Проверяю файл: ${photoPath}`);
+    log(`[МОНИТОРИНГ ФОТО] Проверяю файл: ${photoPath}`);
     const currentBuffer = await downloadFileToBuffer(photoPath);
     if (!currentBuffer) {
-      console.log(`[МОНИТОРИНГ ФОТО] Файл не найден или не удалось скачать.`);
+      log(`[МОНИТОРИНГ ФОТО] Файл не найден или не удалось скачать.`);
       return;
     }
 
@@ -172,12 +184,12 @@ async function checkPhotoChanges() {
     if (!previousPhotoBuffer) {
       previousPhotoBuffer = currentImg.data;
       previousPhotoDimensions = { width: currentImg.width, height: currentImg.height };
-      console.log(`[МОНИТОРИНГ ФОТО] Базовое изображение успешно сохранено в память.`);
+      log(`[МОНИТОРИНГ ФОТО] Базовое изображение успешно сохранено в память.`);
       return;
     }
 
     if (currentImg.width !== previousPhotoDimensions.width || currentImg.height !== previousPhotoDimensions.height) {
-      console.log(`[МОНИТОРИНГ ФОТО] Изменилось разрешение картинки. Считаем за 100% изменение.`);
+      log(`[МОНИТОРИНГ ФОТО] Изменилось разрешение картинки (${previousPhotoDimensions.width}x${previousPhotoDimensions.height} -> ${currentImg.width}x${currentImg.height}). Фиксируем 100% изменение.`);
       previousPhotoBuffer = currentImg.data;
       previousPhotoDimensions = { width: currentImg.width, height: currentImg.height };
       await sendPhotoAlert(currentBuffer, photoPath, 100);
@@ -197,26 +209,27 @@ async function checkPhotoChanges() {
     );
 
     const diffPercent = (mismatchedPixels / totalPixels) * 100;
-    console.log(`[МОНИТОРИНГ ФОТО] Разница с прошлым кадром: ${diffPercent.toFixed(2)}%`);
+    
+    // ЛОГ: На сколько процентов изменилось фото на текущей итерации
+    log(`[МОНИТОРИНГ ФОТО] Результат сравнения: файл изменился на ${diffPercent.toFixed(2)}%`);
 
     const targetThreshold = parseFloat(config.changeThresholdPercent || 10);
-
     previousPhotoBuffer = currentImg.data;
 
     if (diffPercent >= targetThreshold) {
-      console.log(`[МОНИТОРИНГ ФОТО] Порог в ${targetThreshold}% превышен! Отправляю фото...`);
+      log(`[МОНИТОРИНГ ФОТО] Порог в ${targetThreshold}% превышен! Подготовка к отправке...`);
       await sendPhotoAlert(currentBuffer, photoPath, diffPercent);
     } else {
-      console.log(`[МОНИТОРИНГ ФОТО] Изменения незначительны. База обновлена, жду следующий тик.`);
+      log(`[МОНИТОРИНГ ФОТО] Изменения ниже порога (${diffPercent.toFixed(2)}% < ${targetThreshold}%). Уведомление не отправляется.`);
     }
   } catch (error) {
-    console.error('Ошибка в модуле проверки фото:', error.message);
+    log(`Ошибка в модуле проверки фото: ${error.message}`, true);
   }
 }
 
 async function sendPhotoAlert(imageBuffer, diskPath, diffPercent) {
   try {
-    console.log(`[MAX API Фото] Шаг 1: Регистрируем загрузку изображения...`);
+    log(`[MAX API Фото] Шаг 1: Регистрируем загрузку изображения...`);
     const uploadRegResponse = await fetch(`${MAX_API_BASE}/uploads?type=image`, {
       method: 'POST',
       headers: { 'Authorization': botToken, 'Accept': 'application/json' }
@@ -227,7 +240,7 @@ async function sendPhotoAlert(imageBuffer, diskPath, diffPercent) {
     const uploadUrl = regData.url;
     if (!uploadUrl) return;
 
-    console.log(`[MAX API Фото] Шаг 2: Отправляем файл...`);
+    log(`[MAX API Фото] Шаг 2: Отправляем файл...`);
     const formData = new FormData();
     const fileName = diskPath.split('/').pop() || 'photo.jpg';
     const isPng = fileName.toLowerCase().endsWith('.png');
@@ -251,11 +264,12 @@ async function sendPhotoAlert(imageBuffer, diskPath, diffPercent) {
 
     const text = `📸 *Внимание! Изображение изменилось!*\n📌 Файл: \`${diskPath}\`\n📊 Процент изменений: *${diffPercent.toFixed(1)}%*`;
     
+    log(`[МОНИТОРИНГ ФОТО] Инициирую рассылку измененного фото (${diffPercent.toFixed(1)}%) для подписчиков.`);
     await broadcastMessage(text, {
       attachments: [{ type: 'image', payload: { token: imageToken } }]
     });
   } catch (e) {
-    console.error('🔴 Критическая ошибка во время отправки фото:', e.message);
+    log(`Критическая ошибка во время отправки фото: ${e.message}`, true);
   }
 }
 
@@ -322,22 +336,18 @@ async function scanFolderRecursive(currentPath) {
       }
     }
   } catch (error) {
-    console.error(`Ошибка при сканировании пути ${currentPath}:`, error.message);
+    log(`Ошибка при сканировании пути ${currentPath}: ${error.message}`, true);
   }
   return foundItems;
 }
 
-/**
- * Основной цикл фонового мониторинга изменений
- */
 async function checkUpdates() {
   try {
-    console.log(`[${new Date().toLocaleTimeString()}] Запуск сканирования директорий...`);
+    log('Запуск сканирования директорий...');
     
-    //Собираем файлы со всех указанных путей в одну общую кучу
     let currentItems = [];
     for (const path of WATCH_PATHS) {
-      console.log(` -> Проверка изменений в ветке: ${path || '/'}`);
+      log(` -> Проверка изменений в ветке: ${path || '/'}`);
       const folderItems = await scanFolderRecursive(path);
       currentItems = currentItems.concat(folderItems);
     }
@@ -358,11 +368,14 @@ async function checkUpdates() {
         const isMp4Video = !isDir && item.name.toLowerCase().endsWith('.mp4');
 
         if (isDir) {
+          // ЛОГ: Создана папка
+          log(`[ДИСК] Создана новая папка: ${cleanPath}`);
           const text = `📁 *Создана новая папка!*\n📌 Путь: ${cleanPath}\n📅 Обнаружено: ${new Date().toLocaleString('ru-RU')}`;
           await broadcastMessage(text);
         } 
         else if (isMp4Video) {
-          console.log(`Найдено новое видео: ${item.name}. Загрузка...`);
+          // ЛОГ: Найдено новое видео
+          log(`[ДИСК] Добавлено новое видео: ${cleanPath}. Начинаю обработку и отправку.`);
           const infoText = `🎬 *Обнаружено новое видео!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n⏳ Загружаю файл в мессенджер, подождите...`;
           await broadcastMessage(infoText);
 
@@ -379,6 +392,8 @@ async function checkUpdates() {
           }
         } 
         else {
+          // ЛОГ: Добавлен новый файл
+          log(`[ДИСК] Загружен новый файл: ${cleanPath}`);
           const text = `📄 *Загружен новый файл!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n📅 Обнаружено: ${new Date().toLocaleString('ru-RU')}`;
           await broadcastMessage(text);
         }
@@ -394,6 +409,8 @@ async function checkUpdates() {
         const isMp4Video = item.name.toLowerCase().endsWith('.mp4');
 
         if (isMp4Video) {
+          // ЛОГ: Изменено видео
+          log(`[ДИСК] Обновлено существующее видео: ${cleanPath}. Перезагружаю новую версию.`);
           const infoText = `🔄 *Обновлено существующее видео!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n⏳ Перезагружаю обновленную версию...`;
           await broadcastMessage(infoText);
 
@@ -409,6 +426,8 @@ async function checkUpdates() {
             }
           }
         } else {
+          // ЛОГ: Изменен обычный файл
+          log(`[ДИСК] Изменено содержимое файла: ${cleanPath}`);
           const text = `📝 *Изменено содержимое файла!*\n🗂️ Имя: ${item.name}\n📌 Путь: ${cleanPath}\n📅 Изменение зафиксировано: ${new Date().toLocaleString('ru-RU')}`;
           await broadcastMessage(text);
         }
@@ -417,11 +436,11 @@ async function checkUpdates() {
 
     if (isFirstRun) {
       isFirstRun = false;
-      console.log(`✅ База данных инициализирована. Запомнили объектов: ${knownItems.size}. Мониторинг запущен.`);
+      log(`✅ База данных инициализирована. Запомнили объектов: ${knownItems.size}. Мониторинг запущен.`);
     }
 
   } catch (error) {
-    console.error('Ошибка в цикле мониторинга:', error.message);
+    log(`Ошибка в цикле мониторинга: ${error.message}`, true);
   }
 }
 
@@ -430,18 +449,15 @@ async function checkUpdates() {
 // ============================================================================
 bot.start();
 
-// Высчитываем миллисекунды из секунд в конфиге (с фоллбеками на 60 и 30 сек)
 const updatesIntervalMs = parseInt(config.checkUpdatesIntervalSec || 60, 10) * 1000;
 const photoIntervalMs = parseInt(config.checkPhotoIntervalSec || 30, 10) * 1000;
 
-console.log(`Бот фонового мониторинга Яндекс Диска (MAX API 2026) запущен.`);
-console.log(`Интервал проверки директорий: ${updatesIntervalMs / 1000} сек.`);
-console.log(`Интервал проверки фото: ${photoIntervalMs / 1000} сек.`);
+log(`Бот фонового мониторинга Яндекс Диска (MAX API 2026) запущен.`);
+log(`Интервал проверки директорий: ${updatesIntervalMs / 1000} сек.`);
+log(`Интервал проверки фото: ${photoIntervalMs / 1000} сек.`);
 
-// Первый запуск
 checkUpdates();
 checkPhotoChanges();
 
-// Установка динамических интервалов
 setInterval(checkUpdates, updatesIntervalMs);
 setInterval(checkPhotoChanges, photoIntervalMs);

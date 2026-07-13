@@ -24,3 +24,6 @@ config.json
 
 # БД пользователей
 monitoring.db
+
+# Файл логов
+app.log
