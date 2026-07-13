@@ -1,4 +1,5 @@
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+//Для запуска без сертификата
+//process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 import 'dotenv/config';
 import fs from 'fs';
