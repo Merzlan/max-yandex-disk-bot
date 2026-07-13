@@ -426,13 +426,22 @@ async function checkUpdates() {
 }
 
 // ============================================================================
-// ЗАПУСК БОТА И ТАЙМЕРОВ
+// ЗАПУСК БОТА И ДИНАМИЧЕСКИХ ТАЙМЕРОВ
 // ============================================================================
 bot.start();
-console.log('Бот фонового мониторинга Яндекс Диска (MAX API 2026) запущен.');
 
+// Высчитываем миллисекунды из секунд в конфиге (с фоллбеками на 60 и 30 сек)
+const updatesIntervalMs = parseInt(config.checkUpdatesIntervalSec || 60, 10) * 1000;
+const photoIntervalMs = parseInt(config.checkPhotoIntervalSec || 30, 10) * 1000;
+
+console.log(`Бот фонового мониторинга Яндекс Диска (MAX API 2026) запущен.`);
+console.log(`Интервал проверки директорий: ${updatesIntervalMs / 1000} сек.`);
+console.log(`Интервал проверки фото: ${photoIntervalMs / 1000} сек.`);
+
+// Первый запуск
 checkUpdates();
-setInterval(checkUpdates, 60000);
-
 checkPhotoChanges();
-setInterval(checkPhotoChanges, 30000);
+
+// Установка динамических интервалов
+setInterval(checkUpdates, updatesIntervalMs);
+setInterval(checkPhotoChanges, photoIntervalMs);

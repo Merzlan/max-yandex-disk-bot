@@ -21,3 +21,6 @@ certs/
 
 # Конфиги
 config.json
+
+# БД
+monitoring.db
